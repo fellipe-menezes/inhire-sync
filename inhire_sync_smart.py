@@ -33,11 +33,13 @@ import hashlib
 import html
 import json
 import logging
+import random
 import re
 import threading
 import time
 import unicodedata
 import urllib.parse
+import uuid
 from datetime import datetime, timedelta, timezone
 
 import requests
@@ -66,6 +68,8 @@ LOG = logging.getLogger('inhire_sync')
 
 ABA_PADRAO = 'Inhire Sync'
 ABA_HRIS = 'HRIS'
+ABA_TRAVA = '_lock'         # aba com a célula de trava entre execuções (criada sozinha)
+TRAVA_VALIDADE = 90         # segundos: trava mais velha que isso é de uma execução que morreu
 
 # ----------------------------------------------------------------------------
 # MAPEAMENTO (mesmo do Apps Script que já foi testado)
@@ -532,7 +536,7 @@ def dados_pessoais(jt, talent, forms):
     return {k: v for k, v in saida.items() if str(v or '').strip()}
 
 
-CAMPO_NUM_REQ = 'Nº da requisição'
+CAMPO_NUM_REQ = 'Numero da Requisição'
 
 
 def requisicao_do_candidato(job, jt, buscar):
@@ -1187,7 +1191,45 @@ class Planilha:
         except ErroPlanilha:
             return Hris()
 
+    # ---- trava entre execuções (SMART, GitHub Actions...): sem ela, duas rodadas que leem a planilha ao mesmo tempo
+    # podem criar a mesma linha duas vezes. A trava é uma célula (A1 da aba _lock): quem escreveu por último vence.
+    def _travar(self, espera=120):
+        self.garantir_aba(2, ABA_TRAVA)
+        meu = uuid.uuid4().hex
+        limite = time.time() + espera
+        while time.time() < limite:
+            v = self.ler(ABA_TRAVA, "A1:A1")
+            dono, _, desde = str((v[0][0] if v and v[0] else "")).partition("|")
+            try:
+                viva = bool(dono) and time.time() - float(desde) < TRAVA_VALIDADE
+            except ValueError:
+                viva = False
+            if viva:                                       # outra execução está gravando: espera
+                time.sleep(2 + random.random())
+                continue
+            marca = f"{meu}|{time.time()}"
+            self._escrever([{"range": f"{_aspas(ABA_TRAVA)}!A1", "values": [[marca]]}])
+            time.sleep(2)                                  # se duas escreveram juntas, só uma marca sobrevive
+            if self.ler(ABA_TRAVA, "A1:A1") == [[marca]]:
+                return marca
+        raise ErroPlanilha("planilha ocupada por outra execução por mais de 2 min: nada foi gravado, a próxima rodada tenta de novo")
+
+    def _destravar(self, marca):
+        try:
+            if self.ler(ABA_TRAVA, "A1:A1") == [[marca]]:
+                self._escrever([{"range": f"{_aspas(ABA_TRAVA)}!A1", "values": [[""]]}])
+        except ErroPlanilha:
+            pass                                           # a trava expira sozinha em TRAVA_VALIDADE segundos
+
     def gravar(self, linhas, agora=None):
+        """Insere/atualiza as linhas pela Chave, com a planilha travada para outras execuções."""
+        marca = self._travar()
+        try:
+            return self._gravar(linhas, agora)
+        finally:
+            self._destravar(marca)
+
+    def _gravar(self, linhas, agora=None):
         """Insere/atualiza as linhas pela Chave. Preserva Attempt Date e colunas que não são nossas."""
         agora = agora or datetime.now(BRT).strftime("%d/%m/%Y %H:%M:%S")
         aba = _aspas(self.aba)
