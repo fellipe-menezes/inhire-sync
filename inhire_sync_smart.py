@@ -1,4 +1,4 @@
-"""
+﻿"""
 Inhire | Sincronizador de candidatos em OFFER -> Google Sheets | versão para o Code Executor do SMART
 (derivada de inhire_sync.py, original intacto: a lógica de mapeamento é a mesma, já testada).
 
@@ -45,7 +45,7 @@ from datetime import datetime, timedelta, timezone
 import requests
 
 # ============ VALORES FIXOS (variáveis que chegarem preenchidas no nó têm prioridade sobre estas) ============
-VERSAO = '2026-12-16-d'    # aparece no log: confirma qual arquivo está colado no SMART
+VERSAO = '2026-12-23-a'    # aparece no log: confirma qual arquivo está colado no SMART
 DEFAULTS = {
     "mode": "live",
     "inhire_tenant": "shopee",
@@ -68,6 +68,8 @@ LOG = logging.getLogger('inhire_sync')
 
 ABA_PADRAO = 'Inhire Sync'
 ABA_HRIS = 'HRIS'
+SOURCERS_SHEET_ID = '1nqCOecbLSBJElGwzhoXnxRNLsJe9ZJyFTGNHvATbAfA'   # planilha "Dropdowns" (compartilhada com a conta de serviço)
+ABA_SOURCERS = 'sourcers'   # A = nome, B = e-mail dos sourcers
 ABA_TRAVA = '_lock'         # aba com a célula de trava entre execuções (criada sozinha)
 TRAVA_VALIDADE = 90         # segundos: trava mais velha que isso é de uma execução que morreu
 
@@ -308,6 +310,7 @@ class Hris:
         self.por_email = {}
         self.por_nome = {}
         self.por_id = {}
+        self.sourcers = {}                 # e-mail -> nome (aba "sourcers"); preenchido pelo main
         for r in (linhas or []):
             nome = str(r[0]).strip() if len(r) > 0 else ''
             email = str(r[1]).strip().lower() if len(r) > 1 else ''
@@ -326,6 +329,32 @@ class Hris:
 
     def email(self, nome):
         return self.por_nome.get(normalizar(nome), '')
+
+
+CANAL_ATS = 'Aplication on the ATS or Careers'                  # (sic) é assim que está na lista da Offer
+CANAL_RECRUTADOR = 'Linkedin (Hunted by Recruiter)'
+CANAL_SOURCER = 'Linkedin (Hunted by Sourcer)'
+CANAL_INDICACAO = 'Referred by a Shopee employee (including Recruiter referral)'
+
+
+def ler_sourcers(linhas):
+    """Linhas da aba 'sourcers' (A = nome, B = e-mail) -> {e-mail: nome}. O cabeçalho cai fora por não ter '@'."""
+    return {str(r[1]).strip().lower(): str(r[0]).strip() for r in (linhas or [])
+            if len(r) > 1 and '@' in str(r[1])}
+
+
+def canal_de_recrutamento(jt, hris):
+    """Origem do candidato no Inhire -> (Recruiting Channel, nome do sourcer ou ''). Site = ATS; indicação = indicação;
+    o resto é hunting: de alguém da lista de sourcers é 'Hunted by Sourcer' (com o nome dele), senão 'Hunted by Recruiter'."""
+    fonte = jt.get('source')
+    if fonte == 'jobPage':
+        return CANAL_ATS, ''
+    if fonte in ('direct-referral', 'referral'):
+        return CANAL_INDICACAO, ''
+    quem = str(hris.email_por_id(jt.get('userId')) or '').lower()
+    if quem and quem in getattr(hris, 'sourcers', {}):
+        return CANAL_SOURCER, str(jt.get('userName') or hris.sourcers[quem]).strip()
+    return CANAL_RECRUTADOR, ''
 
 
 # código no começo da localidade (ex.: SOC-PR1, HUB-LSP-19, FMH-SAO-V49, FBS-GO3), seguido de hífen, espaço ou fim
@@ -667,8 +696,9 @@ def montar_linha(job, req, jt, talent, talent_id, hris, hoje=None, forms=None):
     linha['Offer attempt'] = '1st Attempt'
     linha['KYE Status'] = 'Validated [Ok to GO]'     # regra do processo: sempre validado
     # canal (valores da lista da planilha): indicação (fonte atual do card) ou, sem ela, sempre Hunted by Recruiter
-    linha['Recruiting Channel'] = ('Referred by a Shopee employee (including Recruiter referral)'
-                                   if (jt.get('source') in ('direct-referral', 'referral')) else 'Linkedin (Hunted by Recruiter)')
+    linha['Recruiting Channel'], nome_sourcer = canal_de_recrutamento(jt, hris)
+    if nome_sourcer:
+        linha['In case of Vendor or Referral name'] = nome_sourcer
     if str(linha.get('Diversity Pool') or '').strip() in ('', 'N/A'):
         linha['Diversity Pool'] = 'Não se aplica'      # sem pool no Inhire: valor da lista da planilha
     for col in ('Declared Gender', 'Declared Sex Orientation'):    # listas fechadas da Offer: sem resposta, "Prefiro não responder"
@@ -1403,6 +1433,15 @@ def main(input):
             except Exception as e:
                 out(f"Destino: planilha id {planilha.sheet_id} | aba {planilha.aba!r} (título não lido: {e})")
         hris = planilha.hris() if (planilha and _liga(inp, "usar_hris")) else hris_do_inhire(cli)   # padrão: usuários do Inhire
+        if _s(inp, "service_account_json"):                # lista de sourcers; sem ela o canal sairia errado, então no live não grava
+            try:
+                hris.sourcers = ler_sourcers(Planilha(_s(inp, "sourcers_sheet_id", SOURCERS_SHEET_ID),
+                                                      _s(inp, "service_account_json"), ABA_SOURCERS).ler(ABA_SOURCERS, "A:B"))
+                out(f"Sourcers lidos: {len(hris.sourcers)}")
+            except ErroPlanilha as e:
+                if modo == "live":
+                    raise ErroPlanilha(f"Lista de sourcers não lida (nada foi gravado): {e}") from None
+                out(f"Aviso: lista de sourcers não lida ({e}); o canal 'Hunted by Sourcer' não será detectado.")
 
         ids = [j.strip() for j in _s(inp, "job_ids").split(",") if j.strip()]
         if not ids:
